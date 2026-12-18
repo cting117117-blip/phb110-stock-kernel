@@ -1,0 +1,163 @@
+name: PHB110 stock kernel
+'on':
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Check source only, or compile and package'
+        type: choice
+        options: [preflight, build]
+        default: preflight
+        required: true
+      device:
+        description: 'For build only, enter adb shell getprop ro.product.device'
+        type: string
+        required: false
+permissions:
+  contents: read
+jobs:
+  stock:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEVICE: ${{ inputs.device }}
+      MODE: ${{ inputs.mode }}
+      MANIFEST: https://github.com/OnePlusOSS/kernel_manifest.git
+      BRANCH: oneplus/sm8550
+    steps:
+      - name: Check OnePlus 11 Android 15 manifest and kernel version
+        run: |
+          set -euo pipefail
+          mkdir report
+          if [[ "$MODE" == build && ! "$DEVICE" =~ ^[a-zA-Z0-9_.-]{2,64}$ ]]; then
+            echo '::error::Enter ro.product.device from the PHB110 phone'; exit 1
+          fi
+          git clone -q --depth 1 -b "$BRANCH" "$MANIFEST" manifests
+          git -C manifests rev-parse HEAD > report/manifest-sha.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, xml.etree.ElementTree as ET, os
+          candidates=[p for p in Path("manifests").glob("*.xml") if re.fullmatch(r"oneplus_?11_v\.xml",p.name,re.I)]
+          if len(candidates)!=1:
+              print(sorted(p.name for p in Path("manifests").glob("*.xml")))
+              raise SystemExit("No unique OnePlus 11 V manifest")
+          p=candidates[0]
+          root=ET.parse(p).getroot()
+          projects=[x for x in root.iter("project") if x.get("path")=="kernel_platform/common"]
+          if len(projects)!=1: raise SystemExit("Check common kernel project in manifest")
+          x=projects[0]
+          rev=x.get("revision") or root.find("default").get("revision")
+          rev=rev.removeprefix("refs/heads/")
+          if x.get("name").removesuffix(".git").split("/")[-1]!="android_kernel_common_oneplus_sm8550" or not re.fullmatch(r"oneplus/sm8550_v_15\.0\.0_oneplus_?11",rev):
+              raise SystemExit(f"Unexpected common source {x.attrib} {rev}")
+          with open(os.environ["GITHUB_ENV"],"a") as f: print(f"XML={p.name}",file=f)
+          Path("report/common-ref").write_text(rev)
+          Path("report/device.xml").write_bytes(p.read_bytes())
+          print(p.name,rev)
+          PY
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_common_oneplus_sm8550/$(cat report/common-ref)/Makefile" -o report/Makefile
+          cat > report/check-version.sh <<'EOF'
+          set -eu
+          v=$(awk '$1=="VERSION"{a=$3} $1=="PATCHLEVEL"{b=$3} $1=="SUBLEVEL"{c=$3} END{print a"."b"."c}' "$1")
+          echo "Source version $v"
+          [[ "$v" == 5.15.167 ]] || { echo '::error::Source differs from 5.15.167'; exit 1; }
+          EOF
+          bash report/check-version.sh report/Makefile
+          df -h .
+      - name: Prepare disposable runner and sync official sources
+        if: inputs.mode == 'build'
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          sudo apt-get update -qq
+          sudo apt-get install -y git-lfs build-essential bc bison flex libssl-dev libelf-dev libncurses-dev dwarves lz4 zstd zip rsync cpio python-is-python3 libxml2-utils device-tree-compiler
+          git config --global user.name kernel-ci
+          git config --global user.email kernel-ci@example.invalid
+          git lfs install
+          sudo curl -fsSL --retry 3 https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod 755 /usr/local/bin/repo
+          mkdir src
+          cd src
+          repo init -u "$MANIFEST" -b "$BRANCH" -m "$XML" --depth=1 --no-clone-bundle --repo-rev=stable
+          cmp "../report/device.xml" ".repo/manifests/$XML"
+          repo sync -c -j4 --no-tags --no-clone-bundle --fail-fast
+          repo manifest -r -o ../report/locked.xml
+          bash ../report/check-version.sh kernel_platform/common/Makefile
+          df -h .
+      - name: Run vendor build without third-party kernel patches
+        if: inputs.mode == 'build'
+        run: |
+          set -euo pipefail
+          cd src
+          test -f kernel_platform/oplus/build/oplus_build_kernel.sh
+          bash kernel_platform/oplus/build/oplus_build_kernel.sh kalama gki 2>&1 | tee ../report/build.log
+      - name: Validate the actual ARM64 Image and embedded config
+        if: inputs.mode == 'build'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re,zlib,hashlib
+          found={}
+          for p in Path("src").rglob("Image"):
+              if not p.is_file() or not (p.parent.name=="dist" or str(p).endswith("/arch/arm64/boot/Image")): continue
+              d=p.read_bytes()
+              if d[56:60]!=b"ARM\x64" or not re.search(rb"Linux version 5\.15\.167(?:[-+ ])",d): continue
+              if b"IKCFG_ST" not in d: continue
+              found[hashlib.sha256(d).hexdigest()]=p
+          print(found)
+          if len(found)!=1: raise SystemExit("Expected one distinct matching Image")
+          p=next(iter(found.values()))
+          d=p.read_bytes()
+          cfg=zlib.decompress(d.split(b"IKCFG_ST",1)[1],31).decode()
+          Path("report/kernel.config").write_text(cfg)
+          for key in "THERMAL CPU_THERMAL THERMAL_GOV_STEP_WISE THERMAL_GOV_USER_SPACE THERMAL_GOV_POWER_ALLOCATOR POWER_SUPPLY".split():
+              if f"CONFIG_{key}=y" not in cfg.splitlines(): raise SystemExit("Missing "+key)
+          Path("Image").write_bytes(d)
+          PY
+      - name: Package kernel only for PHB110
+        if: inputs.mode == 'build'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak
+          git -C ak rev-parse HEAD > report/ak3-sha.txt
+          cd ak
+          cp ../Image Image
+          cat > anykernel.sh <<'EOF'
+          properties() { '
+          kernel.string=OnePlus 11 PHB110 stock source 5.15.167
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=TARGET_DEVICE
+          supported.versions=15
+          supported.patchlevels=
+          '; }
+          block=boot
+          is_slot_device=1
+          ramdisk_compression=auto
+          . tools/ak3-core.sh
+          [ "$(getprop ro.product.model)" = PHB110 ] || abort "PHB110 only"
+          [ -b /dev/block/by-name/init_boot_a ] || [ -b /dev/block/bootdevice/by-name/init_boot_a ] || abort "Missing init_boot_a"
+          split_boot
+          flash_boot
+          EOF
+          sed -i "s/^device.name1=TARGET_DEVICE$/device.name1=$DEVICE/" anykernel.sh
+          bash -n anykernel.sh
+          zip -q -r ../AnyKernel3.zip Image anykernel.sh META-INF tools LICENSE
+          cd ..
+          unzip -tq AnyKernel3.zip
+          sha256sum AnyKernel3.zip Image > report/SHA256SUMS
+      - name: Save results and diagnostic files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PHB110-${{ inputs.mode }}-${{ github.run_number }}
+          path: |
+            report/
+            AnyKernel3.zip
+          retention-days: 7
