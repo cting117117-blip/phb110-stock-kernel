@@ -154,7 +154,7 @@ jobs:
           sha256sum AnyKernel3.zip Image > report/SHA256SUMS
       - name: Save results and diagnostic files
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: PHB110-${{ inputs.mode }}-${{ github.run_number }}
           path: |
